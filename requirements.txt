@@ -1,0 +1,3 @@
+# Mercato has no runtime dependencies — it is pure standard-library Python.
+# The only development dependency is the test runner.
+pytest>=7.0

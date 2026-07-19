@@ -1,0 +1,127 @@
+"""Tests for discounts, tax and the pricing engine."""
+
+from decimal import Decimal
+
+import pytest
+
+from mercato.money import Money
+from mercato.pricing.discounts import Coupon, CouponKind, discount_for, meets_minimum
+from mercato.pricing.engine import PricingEngine, PricingLine
+from mercato.pricing.tax import TaxPolicy
+
+
+# -- discounts -----------------------------------------------------------
+def test_percentage_discount_round_number():
+    coupon = Coupon.percentage("SAVE10", 10)
+    assert discount_for(coupon, Money.of("100")) == Money.of("10")
+
+
+def test_percentage_discount_twenty():
+    coupon = Coupon.percentage("SAVE20", 20)
+    assert discount_for(coupon, Money.of("50")) == Money.of("10")
+
+
+def test_fixed_discount():
+    coupon = Coupon.fixed("FIVE", Money.of("5"))
+    assert discount_for(coupon, Money.of("40")) == Money.of("5")
+
+
+def test_minimum_spend_above_threshold_qualifies():
+    coupon = Coupon.percentage("WELCOME", 10, min_spend=Money.of("40"))
+    # A subtotal comfortably above the minimum qualifies.
+    assert meets_minimum(coupon, Money.of("60"))
+    assert discount_for(coupon, Money.of("60")) == Money.of("6")
+
+
+def test_minimum_spend_below_threshold_declined():
+    coupon = Coupon.percentage("WELCOME", 10, min_spend=Money.of("40"))
+    assert not meets_minimum(coupon, Money.of("30"))
+    assert discount_for(coupon, Money.of("30")).is_zero()
+
+
+def test_no_minimum_always_qualifies():
+    coupon = Coupon.percentage("ANY", 10)
+    assert meets_minimum(coupon, Money.of("1"))
+
+
+def test_max_discount_caps():
+    coupon = Coupon.percentage("BIG", 50, max_discount=Money.of("20"))
+    assert discount_for(coupon, Money.of("100")) == Money.of("20")
+
+
+def test_discount_never_exceeds_subtotal():
+    coupon = Coupon.fixed("HUGE", Money.of("50"))
+    assert discount_for(coupon, Money.of("30")) == Money.of("30")
+
+
+def test_inactive_coupon_gives_nothing():
+    coupon = Coupon.percentage("OLD", 10, active=False)
+    assert discount_for(coupon, Money.of("100")).is_zero()
+
+
+def test_bad_percentage_rejected():
+    with pytest.raises(Exception):
+        Coupon.percentage("BAD", 150)
+
+
+# -- tax -----------------------------------------------------------------
+def test_default_tax_rate():
+    policy = TaxPolicy(default_rate=Decimal("0.10"))
+    assert policy.tax_on(Money.of("100")) == Money.of("10")
+
+
+def test_region_rate_overrides_default():
+    policy = TaxPolicy(default_rate=Decimal("0.05"),
+                       region_rates={"CA": Decimal("0.0725")})
+    assert policy.tax_on(Money.of("200"), region="CA") == Money.of("14.50")
+
+
+def test_category_override_wins():
+    policy = TaxPolicy(default_rate=Decimal("0.10"),
+                       category_overrides={"books": Decimal("0")})
+    assert policy.tax_on(Money.of("50"), region="CA", category="books").is_zero()
+
+
+def test_zero_rate_returns_zero():
+    policy = TaxPolicy(default_rate=Decimal("0"))
+    assert policy.tax_on(Money.of("99")).is_zero()
+
+
+# -- engine --------------------------------------------------------------
+def _lines():
+    return [
+        PricingLine("A", "Item A", Money.of("40"), 1),
+        PricingLine("B", "Item B", Money.of("30"), 2),
+    ]
+
+
+def test_quote_subtotal_and_tax_without_coupon():
+    engine = PricingEngine(TaxPolicy(default_rate=Decimal("0.10")))
+    quote = engine.quote(_lines())
+    assert quote.subtotal == Money.of("100")
+    assert quote.discount.is_zero()
+    assert quote.tax == Money.of("10")
+    assert quote.total == Money.of("110")
+
+
+def test_quote_with_coupon_no_tax():
+    engine = PricingEngine(TaxPolicy(default_rate=Decimal("0")))
+    coupon = Coupon.percentage("SAVE10", 10)
+    quote = engine.quote(_lines(), coupon=coupon)
+    assert quote.subtotal == Money.of("100")
+    assert quote.discount == Money.of("10")
+    assert quote.total == Money.of("90")
+
+
+def test_quote_with_shipping():
+    engine = PricingEngine(TaxPolicy(default_rate=Decimal("0")))
+    quote = engine.quote(_lines(), shipping=Money.of("7.50"))
+    assert quote.total == Money.of("107.50")
+
+
+def test_summarize_reports_savings():
+    engine = PricingEngine(TaxPolicy(default_rate=Decimal("0")))
+    coupon = Coupon.percentage("SAVE25", 25)
+    summary = engine.summarize(engine.quote(_lines(), coupon=coupon))
+    assert summary["you_saved"] == "25%"
+    assert summary["total"] == "$75.00"

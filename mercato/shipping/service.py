@@ -34,6 +34,8 @@ COUNTRY_TO_ZONE: Dict[str, str] = {
     "FRANCE": "zone2",
     "IT": "zone2",
     "ITALY": "zone2",
+    "IE": "zone2",
+    "IRELAND": "zone2",
     "AU": "zone3",
     "AUSTRALIA": "zone3",
     "JP": "zone3",

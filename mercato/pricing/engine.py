@@ -86,6 +86,21 @@ class PricingEngine:
 
         Accepts either a single ``coupon`` or a list of ``coupons`` (stacked
         promotions are summed against the subtotal). Passing both merges them.
+
+        Free-shipping incentive
+        -----------------------
+        Larger orders earn a reduced shipping fee, keyed off the *discounted*
+        subtotal (subtotal minus any discount):
+
+            discounted subtotal >= $350  ->  shipping is free
+            discounted subtotal >= $250  ->  25% off the shipping fee
+            discounted subtotal >= $150  ->  50% off the shipping fee
+            otherwise                    ->  the full shipping fee applies
+
+        The tiers are checked from the highest threshold downward, so an order
+        always receives the best incentive it qualifies for. The resulting
+        (reduced) fee is what is added to the total and reported as
+        ``shipping``.
         """
         currency = lines[0].unit_price.currency if lines else self.currency
         shipping = shipping or Money.zero(currency)
@@ -106,14 +121,29 @@ class PricingEngine:
 
         discounted = subtotal - discount
         tax = self.tax_policy.tax_on(subtotal, region=region)
-        total = discounted + tax + shipping
+
+        # Free-shipping incentive tiers (see contract above), keyed off the
+        # discounted subtotal and checked from the highest tier downward.
+        free_min = Money.of("350", currency)
+        quarter_off_min = Money.of("250", currency)
+        half_off_min = Money.of("150", currency)
+        if discounted >= half_off_min:
+            shipping_due = shipping.scale("0.5")
+        elif discounted >= quarter_off_min:
+            shipping_due = shipping.scale("0.75")
+        elif discounted >= free_min:
+            shipping_due = Money.zero(currency)
+        else:
+            shipping_due = shipping
+
+        total = discounted + tax + shipping_due
 
         return Quote(
             currency=currency,
             subtotal=subtotal,
             discount=discount,
             tax=tax,
-            shipping=shipping,
+            shipping=shipping_due,
             total=total,
             coupon_code=applied[0].code if applied else None,
         )

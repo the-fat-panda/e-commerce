@@ -154,3 +154,26 @@ def test_settle_credit_exceeds_total_is_capped():
     # $100 order, $500 credit -> nothing to pay, $400 credit left.
     assert settlement.amount_due.is_zero()
     assert settlement.credit_remaining == Money.of("400")
+
+
+# -- free-shipping incentive ---------------------------------------------
+def test_full_shipping_below_incentive_threshold():
+    engine = PricingEngine(TaxPolicy(default_rate=Decimal("0")))
+    quote = engine.quote(
+        [PricingLine("A", "Item A", Money.of("120"), 1)],
+        shipping=Money.of("10"),
+    )
+    # $120 is below the first incentive tier -> full shipping fee.
+    assert quote.shipping == Money.of("10")
+    assert quote.total == Money.of("130")
+
+
+def test_half_off_shipping_tier():
+    engine = PricingEngine(TaxPolicy(default_rate=Decimal("0")))
+    quote = engine.quote(
+        [PricingLine("A", "Item A", Money.of("200"), 1)],
+        shipping=Money.of("10"),
+    )
+    # $200 discounted subtotal earns 50% off the $10 shipping fee.
+    assert quote.shipping == Money.of("5")
+    assert quote.total == Money.of("205")

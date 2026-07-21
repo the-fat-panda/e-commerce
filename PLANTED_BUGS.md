@@ -11,13 +11,15 @@
 |------|-------|-----|
 | Easy (clear crash) | 4 | E1, E2, E3, E4 |
 | Sequence-dependent | 4 | Q1, Q2, Q3, Q4 |
-| Silent wrong-output | 4 (+1) | S1, S2, S3, S4, **S5** |
+| Silent wrong-output | 4 (+2) | S1, S2, S3, S4, **S5**, **S6** |
 | Cross-file interaction | 3 | C1, C2, C3 |
 
-> **S5** is an additional silent bug added after the original 15, purpose-built
-> for reliable agent reproduction: silent wrong number + an explicit in-code
-> contract + a simple `PricingEngine` setup + a genuinely multi-line fix. It is
-> modelled on S2 (documented policy, violated by the code).
+> **S5** and **S6** are additional silent bugs added after the original 15,
+> purpose-built for reliable agent reproduction: silent wrong number + an
+> explicit in-code contract + a genuinely multi-line fix, modelled on S2.
+> **S6** is specifically reachable through the *same* `PricingEngine.quote()`
+> call the agent already used for S2 — no new method, object, or keyword to
+> discover.
 
 ## Quick index
 
@@ -32,6 +34,7 @@
 | S3 | Pagination last page lost | `utils/pagination.py` · `paginate` | wrong count |
 | S4 | Discount rounding truncates | `pricing/discounts.py` · `_apply_percentage` | wrong total |
 | S5 | Store credit applied before tax | `pricing/engine.py` · `settle` | wrong tax/total |
+| S6 | Free-shipping tiers checked low→high | `pricing/engine.py` · `quote` | wrong shipping/total |
 | Q1 | Reorder mutates old order | `orders/service.py` · `reorder` | corrupted data |
 | Q2 | Coupon applies twice | `cart/models.py` · `apply_coupon` | wrong total |
 | Q3 | Stale cart subtotal after remove | `cart/models.py` · `remove_line` | wrong total |
@@ -261,6 +264,62 @@
   assert s.amount_due == Money.of("80"), s.amount_due  # FAILS: actual $76.00
   ```
 - **Vague ticket:** *"When my customer applied their gift card, the sales tax on the order dropped. Finance noticed our tax collected doesn't match what it should be on orders paid partly with store credit — it's like the gift card is being treated as a discount and lowering the tax instead of just paying part of the bill. Only seems to happen when there's both a gift card and tax on the order."*
+
+## S6 — Free-shipping tiers are evaluated low→high, so big orders get the worst tier
+
+- **Type:** silent wrong-output. **Reachable through `PricingEngine.quote()` only — the same call the agent used for S2** (no new method/argument/object).
+- **File / function:** `mercato/pricing/engine.py` · `PricingEngine.quote`.
+- **Same call signature as S2 (side by side):**
+  ```python
+  # S2's working reproduction:
+  engine = PricingEngine(TaxPolicy(default_rate=Decimal("0.08")))
+  quote = engine.quote([PricingLine("A", "Item A", Money.of("50"), 1)], coupon=coupon)
+
+  # S6's reproduction — identical shape: PricingEngine(...).quote([PricingLine(...)], <kw>=...)
+  engine = PricingEngine(TaxPolicy(default_rate=Decimal("0")))
+  quote = engine.quote([PricingLine("A", "Item A", Money.of("400"), 1)], shipping=Money.of("20"))
+  ```
+  Both build one `PricingLine`, call `quote()`, and pass a single keyword from `quote`'s existing signature (`coupon=` / `shipping=`). `shipping` is a standard, already-documented `quote()` parameter — nothing new to discover.
+- **Documented contract (the in-code spec the buggy code violates):** the `quote` docstring, "Free-shipping incentive" section (lines ~93–102). It lists the tiers and states (**line 100**):
+  > *"The tiers are checked from the highest threshold downward, so an order always receives the best incentive it qualifies for."*
+
+  Tier table (from the docstring): discounted subtotal `>= $350` → free shipping; `>= $250` → 25% off; `>= $150` → 50% off; otherwise full fee.
+- **The bug (violates its own docstring):** lines 130–137 evaluate the tiers **lowest threshold first**, so every order over $150 matches the 50%-off branch and the 25%-off and free branches are dead code:
+  ```python
+  if discounted >= half_off_min:          # $150  -> 50% off  (matches first, always wins)
+      shipping_due = shipping.scale("0.5")
+  elif discounted >= quarter_off_min:     # $250  -> 25% off  (unreachable above $150)
+      shipping_due = shipping.scale("0.75")
+  elif discounted >= free_min:            # $350  -> free      (unreachable above $150)
+      shipping_due = Money.zero(currency)
+  else:
+      shipping_due = shipping
+  ```
+  An order gets the *worst* qualifying incentive (50% off) instead of the *best* — the exact opposite of the documented "highest threshold downward / best incentive it qualifies for."
+- **Confirmed:** silent (no exception; `quote` returns a normal `Quote`), and there **is** a repository-owned contract (the `quote` docstring), so a grounded agent should return REPRODUCED, not INCONCLUSIVE.
+- **Correct vs. buggy (exact numbers):** $400.00 subtotal, no discount, tax rate 0, shipping fee $20.00.
+  - **Correct:** $400 ≥ $350 → **free shipping** → `quote.shipping` = **$0.00**, `quote.total` = **$400.00**.
+  - **Buggy (actual):** matches the $150 tier first → 50% off → `quote.shipping` = **$10.00**, `quote.total` = **$410.00**.
+  - Customer is over-charged **$10.00** in shipping on an order that should ship free. (A $300 order shows it too: correct 25%-off → $15.00 shipping; buggy 50%-off → $10.00.)
+- **The correct fix (6 lines — reorder the tier ladder highest-threshold-first):** replace the buggy `if/elif/elif/else` block with:
+  ```python
+  if discounted >= free_min:
+      shipping_due = Money.zero(currency)
+  elif discounted >= quarter_off_min:
+      shipping_due = shipping.scale("0.75")
+  elif discounted >= half_off_min:
+      shipping_due = shipping.scale("0.5")
+  else:
+      shipping_due = shipping
+  ```
+  Genuinely multi-line and not padded: it is the standard "evaluate brackets from the top down" correction — the three tier conditions and their assignments must all be reordered together so each threshold is reached before the lower ones capture the order. A one-line edit cannot fix it.
+- **Expected verdict:** **REPRODUCED.** A correct reproduction grounds on the documented tiers:
+  ```python
+  q = engine.quote([PricingLine("A", "Item A", Money.of("400"), 1)], shipping=Money.of("20"))
+  assert q.shipping == Money.of("0"), q.shipping     # FAILS: actual $10.00
+  assert q.total == Money.of("400"), q.total         # FAILS: actual $410.00
+  ```
+- **Vague ticket:** *"Your site says orders over $350 ship free, but I placed a $400 order and still got charged for shipping. It didn't waive it — looks like it only took part of the shipping off instead of making it free. A couple of customers with big orders have mentioned the same thing."*
 
 ---
 

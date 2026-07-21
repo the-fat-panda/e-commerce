@@ -125,3 +125,32 @@ def test_summarize_reports_savings():
     summary = engine.summarize(engine.quote(_lines(), coupon=coupon))
     assert summary["you_saved"] == "25%"
     assert summary["total"] == "$75.00"
+
+
+# -- settlement ----------------------------------------------------------
+def test_settle_without_store_credit():
+    engine = PricingEngine(TaxPolicy(default_rate=Decimal("0.10")))
+    settlement = engine.settle(_lines(), shipping=Money.of("10"))
+    # $100 subtotal, 10% tax, $10 shipping, no credit.
+    assert settlement.subtotal == Money.of("100")
+    assert settlement.tax == Money.of("10")
+    assert settlement.credit_applied.is_zero()
+    assert settlement.amount_due == Money.of("120")
+
+
+def test_settle_credit_with_no_tax():
+    engine = PricingEngine(TaxPolicy(default_rate=Decimal("0")))
+    settlement = engine.settle(
+        _lines(), shipping=Money.of("10"), store_credit=Money.of("40"))
+    # $100 + $10 shipping - $40 credit, tax-free jurisdiction.
+    assert settlement.credit_applied == Money.of("40")
+    assert settlement.credit_remaining.is_zero()
+    assert settlement.amount_due == Money.of("70")
+
+
+def test_settle_credit_exceeds_total_is_capped():
+    engine = PricingEngine(TaxPolicy(default_rate=Decimal("0")))
+    settlement = engine.settle(_lines(), store_credit=Money.of("500"))
+    # $100 order, $500 credit -> nothing to pay, $400 credit left.
+    assert settlement.amount_due.is_zero()
+    assert settlement.credit_remaining == Money.of("400")

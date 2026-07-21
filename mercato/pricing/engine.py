@@ -51,6 +51,20 @@ class Quote:
         return self.subtotal - self.discount
 
 
+@dataclass(frozen=True)
+class Settlement:
+    """The final amount a customer owes after store credit is applied."""
+
+    currency: str
+    subtotal: Money
+    discount: Money
+    tax: Money
+    shipping: Money
+    credit_applied: Money
+    credit_remaining: Money
+    amount_due: Money
+
+
 class PricingEngine:
     """Prices a set of lines into a :class:`Quote`."""
 
@@ -102,6 +116,72 @@ class PricingEngine:
             shipping=shipping,
             total=total,
             coupon_code=applied[0].code if applied else None,
+        )
+
+    def settle(
+        self,
+        lines: List[PricingLine],
+        *,
+        coupon: Optional[Coupon] = None,
+        coupons: Optional[List[Coupon]] = None,
+        shipping: Optional[Money] = None,
+        region: Optional[str] = None,
+        store_credit: Optional[Money] = None,
+    ) -> Settlement:
+        """Settle an order to a final amount due, applying store credit.
+
+        Store credit (gift-card balance, refunds-as-credit, loyalty credit)
+        settles an order through a fixed waterfall. Each step runs on the
+        running balance from the previous step, in this exact order:
+
+          1. Merchandise subtotal = sum of the line totals.
+          2. Subtract order-level discount (coupons) from the subtotal.
+          3. Add sales tax, charged on the discounted subtotal.
+          4. Add the shipping fee, giving the gross amount due.
+          5. Subtract store credit LAST, from that gross amount. Store credit
+             is a form of payment, not a discount: it is applied after tax and
+             shipping and therefore never lowers the tax the customer owes.
+
+        Credit is applied up to the gross amount due (it can settle an order to
+        zero but never below); any unused balance is returned as
+        ``credit_remaining``.
+        """
+        currency = lines[0].unit_price.currency if lines else self.currency
+        shipping = shipping or Money.zero(currency)
+        credit = store_credit or Money.zero(currency)
+
+        applied: List[Coupon] = list(coupons) if coupons else []
+        if coupon is not None:
+            applied.append(coupon)
+
+        subtotal = Money.zero(currency)
+        for line in lines:
+            subtotal = subtotal + line.line_total
+
+        discount = Money.zero(currency)
+        for c in applied:
+            discount = discount + discount_for(c, subtotal)
+        if discount > subtotal:
+            discount = subtotal
+        discounted = subtotal - discount
+
+        # Redeem the customer's store credit against the merchandise balance,
+        # then tax and ship whatever is left for them to pay.
+        credit_applied = credit if credit <= discounted else discounted
+        net = discounted - credit_applied
+        tax = self.tax_policy.tax_on(net, region=region)
+        amount_due = net + tax + shipping
+        credit_remaining = credit - credit_applied
+
+        return Settlement(
+            currency=currency,
+            subtotal=subtotal,
+            discount=discount,
+            tax=tax,
+            shipping=shipping,
+            credit_applied=credit_applied,
+            credit_remaining=credit_remaining,
+            amount_due=amount_due,
         )
 
     def summarize(self, quote: Quote) -> Dict[str, str]:

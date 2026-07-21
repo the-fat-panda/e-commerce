@@ -11,8 +11,13 @@
 |------|-------|-----|
 | Easy (clear crash) | 4 | E1, E2, E3, E4 |
 | Sequence-dependent | 4 | Q1, Q2, Q3, Q4 |
-| Silent wrong-output | 4 | S1, S2, S3, S4 |
+| Silent wrong-output | 4 (+1) | S1, S2, S3, S4, **S5** |
 | Cross-file interaction | 3 | C1, C2, C3 |
+
+> **S5** is an additional silent bug added after the original 15, purpose-built
+> for reliable agent reproduction: silent wrong number + an explicit in-code
+> contract + a simple `PricingEngine` setup + a genuinely multi-line fix. It is
+> modelled on S2 (documented policy, violated by the code).
 
 ## Quick index
 
@@ -26,6 +31,7 @@
 | S2 | Tax on pre-discount subtotal | `pricing/engine.py` · `quote` | wrong total |
 | S3 | Pagination last page lost | `utils/pagination.py` · `paginate` | wrong count |
 | S4 | Discount rounding truncates | `pricing/discounts.py` · `_apply_percentage` | wrong total |
+| S5 | Store credit applied before tax | `pricing/engine.py` · `settle` | wrong tax/total |
 | Q1 | Reorder mutates old order | `orders/service.py` · `reorder` | corrupted data |
 | Q2 | Coupon applies twice | `cart/models.py` · `apply_coupon` | wrong total |
 | Q3 | Stale cart subtotal after remove | `cart/models.py` · `remove_line` | wrong total |
@@ -202,6 +208,59 @@
   - 10% off **$9.99** (999) → correct **$1.00** (100); actual **$0.99** (99). Customer overpays **$0.01**.
   - 10% off **$2.99** (299) → correct **$0.30**; actual **$0.29**.
 - **Vague ticket:** *"The math on my discount is a hair off. My 10%-off code takes off a penny less than 10% every time. Small, but it's wrong."*
+
+## S5 — Store credit is applied before tax, shrinking the tax base
+
+- **Type:** silent wrong-output (added post-hoc; built to mirror S2's reliable pattern — silent + documented contract + simple `PricingEngine` setup).
+- **File / function:** `mercato/pricing/engine.py` · `PricingEngine.settle`.
+- **Documented contract (the in-code spec the buggy code violates):** the `settle` docstring spells out the settlement waterfall. Key lines:
+  - line 139: *"3. Add sales tax, charged on the discounted subtotal."*
+  - lines 141–143: *"5. Subtract store credit LAST, from that gross amount. Store credit is a form of payment, not a discount: it is applied after tax and shipping and therefore never lowers the tax the customer owes."*
+- **The bug (violates its own docstring):** lines 168–172 redeem the store credit against the **discounted merchandise** *before* tax, then tax the post-credit remainder:
+  ```python
+  credit_applied = credit if credit <= discounted else discounted
+  net = discounted - credit_applied
+  tax = self.tax_policy.tax_on(net, region=region)   # tax on the post-credit base
+  amount_due = net + tax + shipping
+  ```
+  This makes step 5 happen at step 2's position, so store credit shrinks the taxable base — exactly what the docstring says must never happen.
+- **Confirmed:** silent (no exception; `settle` returns a well-formed `Settlement`), and there **is** a repository-owned contract (the `settle` docstring), so a grounded agent should return REPRODUCED, not INCONCLUSIVE.
+- **Trigger (simple public-API call — same instantiation as the tax bug):**
+  ```python
+  from decimal import Decimal
+  from mercato.money import Money
+  from mercato.pricing.engine import PricingEngine, PricingLine
+  from mercato.pricing.tax import TaxPolicy
+
+  engine = PricingEngine(TaxPolicy(default_rate=Decimal("0.10")))
+  s = engine.settle(
+      [PricingLine("A", "Item A", Money.of("100"), 1)],
+      shipping=Money.of("10"),
+      store_credit=Money.of("40"),
+  )
+  ```
+  Manifests whenever `store_credit > 0` **and** the tax rate `> 0`. (No coupon needed.)
+- **Correct vs. buggy (exact numbers):** $100.00 subtotal, no discount, 10% tax, $10.00 shipping, $40.00 store credit.
+  - **Correct:** tax on the discounted $100.00 = **$10.00**; gross due = $120.00; minus $40 credit → **`amount_due` $80.00**.
+  - **Buggy (actual):** credit taken off first ($100 → $60), tax on $60 = **`tax` $6.00**; **`amount_due` $76.00**.
+  - The store under-collects **$4.00** of tax on this one order (customer pays $76.00 instead of $80.00).
+- **The correct fix (5–6 lines — reorder the waterfall and recompute the intermediates):** replace the buggy block (lines 168–172) with:
+  ```python
+  # Tax and ship the full discounted balance, THEN redeem store credit
+  # against the gross amount due (credit is a payment, not a discount).
+  tax = self.tax_policy.tax_on(discounted, region=region)
+  gross_due = discounted + tax + shipping
+  credit_applied = credit if credit <= gross_due else gross_due
+  amount_due = gross_due - credit_applied
+  credit_remaining = credit - credit_applied
+  ```
+  Every line is load-bearing: (1) tax must move to the pre-credit `discounted` base, (2) a new `gross_due` intermediate is needed, (3) the credit clamp must be against `gross_due` not `discounted`, (4) `amount_due` becomes `gross_due − credit_applied`, (5) `credit_remaining` recomputed. It is not reducible to a one-liner — the ordering and three intermediates all change together.
+- **Expected verdict:** **REPRODUCED.** A correct reproduction asserts against the documented policy:
+  ```python
+  assert s.tax == Money.of("10"), s.tax            # FAILS: actual $6.00
+  assert s.amount_due == Money.of("80"), s.amount_due  # FAILS: actual $76.00
+  ```
+- **Vague ticket:** *"When my customer applied their gift card, the sales tax on the order dropped. Finance noticed our tax collected doesn't match what it should be on orders paid partly with store credit — it's like the gift card is being treated as a discount and lowering the tax instead of just paying part of the bill. Only seems to happen when there's both a gift card and tax on the order."*
 
 ---
 

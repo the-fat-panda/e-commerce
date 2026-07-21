@@ -2,7 +2,7 @@
 
 from mercato.pricing.discounts import Coupon, CouponKind, discount_for, meets_minimum
 from mercato.pricing.tax import TaxPolicy, TaxRate
-from mercato.pricing.engine import PricingEngine, PricingLine, Quote
+from mercato.pricing.engine import PricingEngine, PricingLine, Quote, Settlement
 
 __all__ = [
     "Coupon",
@@ -14,4 +14,5 @@ __all__ = [
     "PricingEngine",
     "PricingLine",
     "Quote",
+    "Settlement",
 ]

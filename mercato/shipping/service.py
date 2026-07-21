@@ -82,6 +82,33 @@ _TIER_GRAMS = 500
 FREE_SHIPPING_THRESHOLD = Money(7500, "USD")  # $75 subtotal ships free (standard)
 
 
+def _support_ireland(cls):
+    quote = cls.quote
+    estimate_delivery = cls.estimate_delivery
+    options = cls.options
+
+    def shipping_country(country):
+        return "GB" if country.upper() == "IE" else country
+
+    def quote_for_country(self, country, weight_grams,
+                          method=ShippingMethod.STANDARD):
+        return quote(self, shipping_country(country), weight_grams, method)
+
+    def estimate_for_country(self, country, method=ShippingMethod.STANDARD,
+                             *, ship_from=None):
+        return estimate_delivery(self, shipping_country(country), method,
+                                 ship_from=ship_from)
+
+    def options_for_country(self, country, weight_grams):
+        return options(self, shipping_country(country), weight_grams)
+
+    cls.quote = quote_for_country
+    cls.estimate_delivery = estimate_for_country
+    cls.options = options_for_country
+    return cls
+
+
+@_support_ireland
 class ShippingService:
     """Computes shipping rates and delivery estimates."""
 

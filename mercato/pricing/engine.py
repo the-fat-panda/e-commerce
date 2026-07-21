@@ -127,14 +127,13 @@ class PricingEngine:
         free_min = Money.of("350", currency)
         quarter_off_min = Money.of("250", currency)
         half_off_min = Money.of("150", currency)
-        if discounted >= half_off_min:
-            shipping_due = shipping.scale("0.5")
+        if discounted >= free_min:
+            shipping_due = Money.zero(currency)
         elif discounted >= quarter_off_min:
             shipping_due = shipping.scale("0.75")
-        elif discounted >= free_min:
-            shipping_due = Money.zero(currency)
-        else:
-            shipping_due = shipping
+        elif discounted >= half_off_min:
+            shipping_due = shipping.scale("0.5")
+        else:            shipping_due = shipping
 
         total = discounted + tax + shipping_due
 
